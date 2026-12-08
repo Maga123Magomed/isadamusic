@@ -47,6 +47,28 @@ powershell -ExecutionPolicy Bypass -File install_autostart.ps1
 
 > Бот работает, пока компьютер включён и не спит.
 
+## ☁️ Работа 24/7 на бесплатном сервере
+
+Чтобы бот работал при выключенном компьютере, поставь его на бесплатный сервер с Ubuntu:
+
+- **Oracle Cloud Always Free** — до 4 ядер и 24 ГБ памяти бесплатно навсегда;
+- **Google Cloud Free Tier** — машина `e2-micro` в регионах `us-west1` / `us-central1` / `us-east1`.
+
+Обоим нужна банковская карта для проверки при регистрации (деньги не списываются, если не выходить за бесплатные лимиты).
+
+Создай сервер с **Ubuntu**, открой его консоль (кнопка SSH в браузере) и выполни одну команду:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Maga123Magomed/isadamusic/main/deploy/install.sh | bash
+```
+
+Скрипт спросит токен бота и всё настроит сам: бот стартует при загрузке сервера,
+перезапускается при сбоях и раз в сутки обновляет yt-dlp.
+
+> ⚠️ Одновременно бот может работать только в одном месте. После запуска на сервере
+> отключи его на компьютере: `Unregister-ScheduledTask IsadaMusicBot -Confirm:$false`
+> и заверши процессы `bot.py`.
+
 ## ⚙️ Настройки (`bot.py`)
 
 | Параметр | По умолчанию | Что делает |
@@ -66,6 +88,7 @@ powershell -ExecutionPolicy Bypass -File install_autostart.ps1
 bot.py                 — сам бот
 runner.pyw             — держит бота запущенным 24/7
 install_autostart.ps1  — автозапуск через планировщик Windows
+deploy/install.sh      — установка на Linux-сервер (24/7)
 requirements.txt       — зависимости
 .env.example           — образец файла с токеном
 ```
