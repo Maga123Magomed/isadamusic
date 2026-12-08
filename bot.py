@@ -392,7 +392,9 @@ async def upload_to_storage(track: dict, title: str, performer: str) -> str | No
 
 
 async def warm_library():
-    """Раз в 12 часов догружает в хранилище новые треки из чартов."""
+    """Раз в 12 часов догружает в хранилище новые треки из чартов (если PRELOAD_CHARTS=1)."""
+    if os.getenv("PRELOAD_CHARTS", "0") != "1":
+        return
     while True:
         if settings.get("storage_chat_id"):
             try:
@@ -433,6 +435,59 @@ async def warm_library():
         warm_now.clear()
 
 
+def _index_audio(message: Message) -> str | None:
+    """Добавляет аудио из канала-хранилища в библиотеку. Возвращает ключ или None (дубль)."""
+    a = message.audio
+    title = a.title or (Path(a.file_name).stem if a.file_name else "") or "Без названия"
+    performer = a.performer or ""
+    name = " ".join(norm_tokens(f"{performer} {title}"))
+    by_name = settings.setdefault("by_name", {})
+    if name and by_name.get(name) in sent_cache:
+        return None
+    key = f"tg:{a.file_unique_id}"
+    sent_cache[key] = {"file_id": a.file_id, "title": title, "performer": performer,
+                       "ts": int(time.time())}
+    if name:
+        by_name[name] = key
+    return key
+
+
+_index_dirty = False
+
+
+async def _flush_index():
+    global _index_dirty
+    await asyncio.sleep(5)  # пачкой, чтобы не писать файл на каждый трек
+    if _index_dirty:
+        _index_dirty = False
+        _save_cache()
+        _save_settings()
+        log.info("библиотека: %d треков", len(sent_cache))
+
+
+@dp.channel_post(F.audio)
+async def on_storage_audio(message: Message):
+    """Всё, что попадает в канал-хранилище (пересылка из других каналов, импорт), — в библиотеку."""
+    global _index_dirty
+    if message.chat.id != settings.get("storage_chat_id"):
+        return
+    if _index_audio(message):
+        if not _index_dirty:
+            _index_dirty = True
+            asyncio.create_task(_flush_index())
+
+
+@dp.message(F.audio & (F.chat.type == "private"))
+async def on_private_audio(message: Message):
+    """Прислала трек боту — копируем его в хранилище (внутри Telegram, без скачивания)."""
+    storage = settings.get("storage_chat_id")
+    if not storage:
+        await message.answer("🥺 Сначала подключи канал-хранилище: добавь меня туда администратором 💕")
+        return
+    await message.copy_to(storage, disable_notification=True)
+    await message.answer("💾 Сохранила в библиотеку — теперь этот трек будет находиться мгновенно ⚡")
+
+
 @dp.my_chat_member(F.chat.type == "channel")
 async def on_channel_admin(event: ChatMemberUpdated):
     """Бота сделали админом канала — этот канал становится хранилищем библиотеки."""
@@ -449,14 +504,15 @@ async def on_channel_admin(event: ChatMemberUpdated):
         await bot.send_message(
             event.chat.id,
             "🎀 <b>Музыкальная библиотека Исады</b>\n\n"
-            "Здесь хранятся заранее загруженные треки — благодаря им бот присылает музыку мгновенно ⚡\n"
+            "Здесь хранятся треки библиотеки — благодаря им бот присылает музыку мгновенно ⚡\n"
+            "Пересылайте сюда музыку из других каналов — бот запомнит каждый трек 🎶\n"
             "<i>Канал можно убрать в архив и выключить уведомления 💕</i>",
         )
         await bot.send_message(
             event.from_user.id,
-            "⚡ Ура! Канал подключён как хранилище.\n"
-            "Начинаю загружать туда популярные треки из чартов — через полчаса–час "
-            "они будут приходить мгновенно 💗",
+            "⚡ Ура! Канал подключён как хранилище.\n\n"
+            "Пересылай туда музыку из любых каналов (или присылай треки мне) — "
+            "всё, что попадёт в хранилище, будет находиться и приходить мгновенно 💗",
         )
     except Exception:
         pass

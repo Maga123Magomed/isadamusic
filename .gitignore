@@ -17,3 +17,8 @@ venv/
 audio_cache/
 settings.json
 settings.tmp
+
+# вход в аккаунт Telegram для импорта — секрет!
+*.session
+*.session-journal
+import_state.json
