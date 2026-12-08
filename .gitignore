@@ -15,3 +15,5 @@ venv/
 
 # скачанные треки
 audio_cache/
+settings.json
+settings.tmp

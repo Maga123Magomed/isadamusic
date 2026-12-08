@@ -31,10 +31,12 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatAction
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
+    ChatMemberUpdated,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -147,7 +149,22 @@ def _ydl_download() -> YoutubeDL:
     return _tls.download
 
 
+_search_memo: dict[str, tuple[float, list[dict]]] = {}
+
+
 def _search(query: str) -> list[dict]:
+    memo_key = " ".join(query.lower().split())
+    hit = _search_memo.get(memo_key)
+    if hit and time.time() - hit[0] < 6 * 3600:
+        return hit[1]
+    results = _search_raw(query)
+    _search_memo[memo_key] = (time.time(), results)
+    if len(_search_memo) > 500:
+        _search_memo.pop(next(iter(_search_memo)))
+    return results
+
+
+def _search_raw(query: str) -> list[dict]:
     info = _ydl_search().extract_info(f"ytsearch{SEARCH_RESULTS}:{query}", download=False)
     results = []
     for e in info.get("entries") or []:
@@ -254,6 +271,196 @@ async def cleanup_loop():
         for k, t in list(downloads.items()):
             if t.done() and (t.cancelled() or t.exception() or not Path(t.result()["path"]).exists()):
                 downloads.pop(k, None)
+
+
+# ---------- библиотека: заранее загруженные треки ----------
+# Популярные треки из чартов заранее качаются и загружаются в приватный канал-хранилище.
+# Telegram хранит их у себя, и бот потом пересылает их мгновенно по file_id —
+# так же устроены большие музыкальные боты.
+
+SETTINGS_FILE = BASE_DIR / "settings.json"
+CHART_REFRESH = 12 * 3600
+CHART_SOURCES = [
+    # Apple Music: топ-100 России
+    ("apple", "https://rss.applemarketingtools.com/api/v2/ru/music/most-played/100/songs.json"),
+    # Deezer: мировой топ-100
+    ("deezer", "https://api.deezer.com/chart/0/tracks?limit=100"),
+]
+
+
+def _load_settings() -> dict:
+    try:
+        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+settings: dict = _load_settings()
+settings.setdefault("warmed", {})
+warm_now = asyncio.Event()
+
+
+def _save_settings():
+    tmp = SETTINGS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(settings, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(SETTINGS_FILE)
+
+
+def norm_tokens(text: str) -> list[str]:
+    return re.sub(r"[^\w]+", " ", text.lower().replace("ё", "е")).split()
+
+
+def lib_search(query: str, limit: int = SEARCH_RESULTS) -> list[tuple[str, dict]]:
+    """Мгновенный поиск по уже загруженным трекам."""
+    q = norm_tokens(query)
+    if not q:
+        return []
+    found = []
+    for key, v in sent_cache.items():
+        hay = norm_tokens(f"{v.get('performer', '')} {v.get('title', '')}")
+        if all(any(h.startswith(t) for h in hay) for t in q):
+            exact = sum(t in hay for t in q)
+            found.append((exact, v.get("ts", 0), key, v))
+    found.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [(k, v) for _, _, k, v in found[:limit]]
+
+
+def key_to_url(key: str) -> str:
+    return f"https://www.youtube.com/watch?v={key[3:]}" if key.startswith("yt:") else key
+
+
+def _fetch_json(url: str):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(3)
+
+
+def _fetch_charts() -> list[tuple[str, str]]:
+    tracks, seen = [], set()
+    for name, url in CHART_SOURCES:
+        try:
+            data = _fetch_json(url)
+            if name == "apple":
+                items = [(r["artistName"], r["name"]) for r in data["feed"]["results"]]
+            else:
+                items = [(r["artist"]["name"], r["title"]) for r in data["data"]]
+        except Exception:
+            log.warning("чарт %s сейчас недоступен", name)
+            continue
+        for artist, title in items:
+            n = " ".join(norm_tokens(f"{artist} {title}"))
+            if n and n not in seen:
+                seen.add(n)
+                tracks.append((artist, title))
+    return tracks
+
+
+def _search_one(query: str) -> str | None:
+    info = _ydl_search().extract_info(f"ytsearch3:{query}", download=False)
+    for e in info.get("entries") or []:
+        if e and e.get("id") and (e.get("duration") or 0) <= MAX_DURATION:
+            return f"https://www.youtube.com/watch?v={e['id']}"
+    return None
+
+
+async def upload_to_storage(track: dict, title: str, performer: str) -> str | None:
+    chat_id = settings.get("storage_chat_id")
+    if not chat_id:
+        return None
+    ext = Path(track["path"]).suffix
+    for attempt in range(3):
+        try:
+            sent = await bot.send_audio(
+                chat_id,
+                audio=FSInputFile(track["path"], filename=f"{performer} - {title}{ext}"),
+                title=title[:64],
+                performer=performer[:64],
+                duration=track["duration"] or None,
+                thumbnail=FSInputFile(track["thumb"]) if track["thumb"] else None,
+                disable_notification=True,
+            )
+            return sent.audio.file_id if sent.audio else None
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+    return None
+
+
+async def warm_library():
+    """Раз в 12 часов догружает в хранилище новые треки из чартов."""
+    while True:
+        if settings.get("storage_chat_id"):
+            try:
+                charts = await run_in_pool(_fetch_charts)
+                added = 0
+                for artist, title in charts:
+                    n = " ".join(norm_tokens(f"{artist} {title}"))
+                    if settings["warmed"].get(n) in sent_cache:
+                        continue
+                    try:
+                        url = await run_in_pool(_search_one, f"{artist} - {title}")
+                        if not url:
+                            continue
+                        key = track_key(url)
+                        if key not in sent_cache:
+                            track = await start_download(url)
+                            if os.path.getsize(track["path"]) > MAX_FILE_SIZE:
+                                continue
+                            file_id = await upload_to_storage(track, title, artist)
+                            if not file_id:
+                                continue
+                            sent_cache[key] = {"file_id": file_id, "title": title,
+                                               "performer": artist, "ts": int(time.time())}
+                            _save_cache()
+                            added += 1
+                            await asyncio.sleep(3)  # бережём лимиты Telegram
+                        settings["warmed"][n] = key
+                        _save_settings()
+                    except Exception:
+                        log.warning("не удалось загрузить в библиотеку: %s - %s", artist, title)
+                log.info("библиотека обновлена: +%d, всего %d треков", added, len(sent_cache))
+            except Exception:
+                log.exception("ошибка обновления библиотеки")
+        try:
+            await asyncio.wait_for(warm_now.wait(), timeout=CHART_REFRESH)
+        except asyncio.TimeoutError:
+            pass
+        warm_now.clear()
+
+
+@dp.my_chat_member(F.chat.type == "channel")
+async def on_channel_admin(event: ChatMemberUpdated):
+    """Бота сделали админом канала — этот канал становится хранилищем библиотеки."""
+    if event.new_chat_member.status != "administrator":
+        return
+    owner = settings.get("storage_owner")
+    if owner and owner != event.from_user.id:
+        return
+    settings["storage_chat_id"] = event.chat.id
+    settings["storage_owner"] = event.from_user.id
+    _save_settings()
+    log.info("хранилище: канал %s", event.chat.id)
+    try:
+        await bot.send_message(
+            event.chat.id,
+            "🎀 <b>Музыкальная библиотека Исады</b>\n\n"
+            "Здесь хранятся заранее загруженные треки — благодаря им бот присылает музыку мгновенно ⚡\n"
+            "<i>Канал можно убрать в архив и выключить уведомления 💕</i>",
+        )
+        await bot.send_message(
+            event.from_user.id,
+            "⚡ Ура! Канал подключён как хранилище.\n"
+            "Начинаю загружать туда популярные треки из чартов — через полчаса–час "
+            "они будут приходить мгновенно 💗",
+        )
+    except Exception:
+        pass
+    warm_now.set()
 
 
 # ---------- оформление ----------
@@ -399,9 +606,66 @@ async def handle_link(message: Message):
     await send_track(message, url)
 
 
+# запросы для кнопки «другие варианты»: короткий id -> текст запроса
+more_queries: dict[str, str] = {}
+
+
 @dp.message(F.text & ~F.text.startswith("/"))
 async def handle_query(message: Message):
     query = message.text.strip()
+    q = html.escape(query)
+
+    # 1) сначала — мгновенно из библиотеки
+    found = lib_search(query)
+    if found:
+        mk = uuid.uuid4().hex[:12]
+        more_queries[mk] = query
+        while len(more_queries) > 2000:
+            more_queries.pop(next(iter(more_queries)))
+        buttons, lines = [], []
+        for i, (key, v) in enumerate(found):
+            sk = uuid.uuid4().hex[:12]
+            search_cache[sk] = {"title": v["title"], "url": key_to_url(key),
+                                "duration": None, "uploader": v.get("performer", "")}
+            label = f"⚡ {v.get('performer', '')} — {v['title']}".replace("⚡  — ", "⚡ ")
+            if len(label) > 58:
+                label = label[:57] + "…"
+            buttons.append([InlineKeyboardButton(text=label, callback_data=f"dl:{sk}")])
+            who = f" — <i>{html.escape(v['performer'])}</i>" if v.get("performer") else ""
+            lines.append(f"{NUM[i]} <b>{html.escape(v['title'])}</b>{who}")
+        buttons.append([InlineKeyboardButton(text="🔎 Другие варианты", callback_data=f"more:{mk}")])
+        await message.answer(
+            f"⚡ <b>Уже есть в библиотеке:</b>\n{LINE}\n\n"
+            + "\n\n".join(lines)
+            + f"\n\n{LINE}\n💗 <i>Нажми — и трек придёт мгновенно</i>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        )
+        return
+
+    await search_and_show(message, query)
+
+
+@dp.callback_query(F.data.startswith("more:"))
+async def handle_more(call: CallbackQuery):
+    query = more_queries.get(call.data[5:])
+    if not query:
+        await call.answer("Запрос устарел, напиши его ещё раз 💕", show_alert=True)
+        return
+    await call.answer("🔎 Ищу ещё...")
+    await search_and_show(call.message, query)
+
+
+@dp.message(Command("library"))
+async def cmd_library(message: Message):
+    storage = "подключено ✅" if settings.get("storage_chat_id") else "не подключено ❌"
+    await message.answer(
+        f"📚 <b>Библиотека</b>\n{LINE}\n"
+        f"Треков, которые приходят мгновенно: <b>{len(sent_cache)}</b>\n"
+        f"Хранилище: {storage}\n\n{FOOTER}"
+    )
+
+
+async def search_and_show(message: Message, query: str):
     q = html.escape(query)
     status = await message.answer(f"🔎 <i>Ищу для тебя «{q}»...</i> ✨")
     await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
@@ -469,6 +733,7 @@ async def setup_profile():
         await bot.set_my_commands([
             BotCommand(command="start", description="🌸 Начать"),
             BotCommand(command="help", description="💡 Как пользоваться"),
+            BotCommand(command="library", description="📚 Библиотека"),
         ])
     except Exception:
         log.exception("не удалось обновить профиль бота")
@@ -480,8 +745,9 @@ async def main():
     await setup_profile()
     asyncio.create_task(cleanup_loop())
     executor.submit(_ydl_download)  # прогреваем заранее
+    asyncio.create_task(warm_library())
     log.info("Бот запущен")
-    await dp.start_polling(bot)
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
 
 if __name__ == "__main__":
