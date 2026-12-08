@@ -1,0 +1,14 @@
+# секреты — токен бота никогда не коммитим
+.env
+
+# рабочие файлы бота
+bot.log
+bot.log.*
+sent_cache.json
+sent_cache.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
