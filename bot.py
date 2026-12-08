@@ -20,10 +20,11 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -52,7 +53,7 @@ if not BOT_TOKEN:
 MAX_FILE_SIZE = 50 * 1024 * 1024  # лимит Telegram Bot API на отправку файла
 MAX_DURATION = 20 * 60            # не качаем аудио длиннее 20 минут
 SEARCH_RESULTS = 5
-PREFETCH_TOP = 3                  # сколько первых результатов поиска качать заранее
+PREFETCH_TOP = 5                  # сколько результатов поиска качать заранее
 PREFETCH_TTL = 15 * 60            # через сколько секунд удалять скачанные заранее файлы
 CACHE_FILE = BASE_DIR / "sent_cache.json"
 URL_RE = re.compile(r"https?://\S+")
@@ -71,8 +72,8 @@ dp = Dispatcher()
 search_cache: dict[str, dict] = {}
 # загрузки в процессе / готовые: ключ трека -> asyncio.Task
 downloads: dict[str, asyncio.Task] = {}
-# не больше 4 загрузок одновременно
-download_semaphore = asyncio.Semaphore(4)
+# не больше 6 загрузок одновременно
+download_semaphore = asyncio.Semaphore(6)
 
 
 # ---------- кэш уже отправленных треков (мгновенная повторная отправка) ----------
@@ -103,13 +104,51 @@ def canonical_url(url: str) -> str:
     return f"https://www.youtube.com/watch?v={m.group(1)}" if m else url
 
 
-# ---------- yt-dlp (синхронные функции, запускаются в отдельном потоке) ----------
+# ---------- yt-dlp ----------
+# Каждый рабочий поток держит свой готовый YoutubeDL: он кэширует плеер YouTube
+# и решённые JS-проверки, поэтому повторные загрузки идут на ~2 секунды быстрее.
+
+AUDIO_DIR = BASE_DIR / "audio_cache"
+AUDIO_DIR.mkdir(exist_ok=True)
+executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="ytdlp")
+_tls = threading.local()
+
+
+def _duration_filter(info, *, incomplete=False):
+    d = info.get("duration")
+    if d and d > MAX_DURATION:
+        return f"Трек слишком длинный ({d // 60} мин), лимит {MAX_DURATION // 60} мин."
+    return None
+
+
+def _ydl_search() -> YoutubeDL:
+    if not hasattr(_tls, "search"):
+        _tls.search = YoutubeDL({
+            "quiet": True, "no_warnings": True, "extract_flat": True,
+            "skip_download": True, "logger": log,
+        })
+    return _tls.search
+
+
+def _ydl_download() -> YoutubeDL:
+    if not hasattr(_tls, "download"):
+        _tls.download = YoutubeDL({
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "noplaylist": True,
+            # M4A/MP3 Telegram играет сам — качаем их и ничего не перекодируем
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
+            "outtmpl": str(AUDIO_DIR / "%(extractor)s_%(id)s.%(ext)s"),
+            "match_filter": _duration_filter,
+            "concurrent_fragment_downloads": 4,
+            "logger": log,
+        })
+    return _tls.download
+
 
 def _search(query: str) -> list[dict]:
-    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True,
-            "logger": log}
-    with YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{SEARCH_RESULTS}:{query}", download=False)
+    info = _ydl_search().extract_info(f"ytsearch{SEARCH_RESULTS}:{query}", download=False)
     results = []
     for e in info.get("entries") or []:
         if not e:
@@ -124,15 +163,10 @@ def _search(query: str) -> list[dict]:
     return results
 
 
-def _duration_filter(info, *, incomplete=False):
-    d = info.get("duration")
-    if d and d > MAX_DURATION:
-        return f"Трек слишком длинный ({d // 60} мин), лимит {MAX_DURATION // 60} мин."
-    return None
-
-
-def _fetch_thumb(info: dict, workdir: str) -> str | None:
+def _fetch_thumb(info: dict, path: Path) -> str | None:
     """Маленькая обложка (Telegram принимает JPEG до 320px и 200 КБ)."""
+    if path.exists():
+        return str(path)
     urls = []
     if info.get("extractor_key") == "Youtube" and info.get("id"):
         urls.append(f"https://i.ytimg.com/vi/{info['id']}/mqdefault.jpg")
@@ -144,39 +178,25 @@ def _fetch_thumb(info: dict, workdir: str) -> str | None:
             with urllib.request.urlopen(u, timeout=5) as r:
                 data = r.read(200 * 1024 + 1)
             if len(data) <= 200 * 1024 and data[:3] == b"\xff\xd8\xff":
-                path = os.path.join(workdir, "cover.jpg")
-                Path(path).write_bytes(data)
-                return path
+                path.write_bytes(data)
+                return str(path)
         except Exception:
             continue
     return None
 
 
-def _download(url: str, workdir: str) -> dict:
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "noprogress": True,
-        "noplaylist": True,
-        # M4A/MP3 Telegram играет сам — качаем их и ничего не перекодируем
-        "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
-        "outtmpl": os.path.join(workdir, "%(id)s.%(ext)s"),
-        "match_filter": _duration_filter,
-        "concurrent_fragment_downloads": 4,
-        "logger": log,
-    }
-    with YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if info.get("_type") == "playlist":
-            entries = [e for e in info.get("entries") or [] if e]
-            if not entries:
-                raise RuntimeError("Не удалось найти трек по ссылке.")
-            info = entries[0]
+def _download(url: str) -> dict:
+    info = _ydl_download().extract_info(url, download=True)
+    if info.get("_type") == "playlist":
+        entries = [e for e in info.get("entries") or [] if e]
+        if not entries:
+            raise RuntimeError("Не удалось найти трек по ссылке.")
+        info = entries[0]
 
-    files = [p for p in Path(workdir).iterdir() if p.suffix != ".jpg"]
-    if not files:
+    reqs = info.get("requested_downloads") or []
+    audio = Path(reqs[0]["filepath"]) if reqs and reqs[0].get("filepath") else None
+    if not audio or not audio.exists():
         raise RuntimeError("Не удалось скачать аудио.")
-    audio = files[0]
     if audio.suffix.lower() not in (".m4a", ".mp3"):
         # редкий случай (например opus/webm) — тогда быстро перегоняем в mp3
         mp3 = audio.with_suffix(".mp3")
@@ -189,33 +209,22 @@ def _download(url: str, workdir: str) -> dict:
 
     return {
         "path": str(audio),
-        "thumb": _fetch_thumb(info, workdir),
+        "thumb": _fetch_thumb(info, audio.with_suffix(".jpg")),
         "title": info.get("track") or info.get("title") or "audio",
         "performer": info.get("artist") or info.get("uploader") or info.get("channel") or "",
         "duration": int(info.get("duration") or 0),
-        "workdir": workdir,
     }
+
+
+async def run_in_pool(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(executor, fn, *args)
 
 
 # ---------- загрузки с предзагрузкой ----------
 
-async def _download_task(url: str, key: str) -> dict:
-    workdir = tempfile.mkdtemp(prefix="musicbot_")
-    try:
-        async with download_semaphore:
-            return await asyncio.to_thread(_download, url, workdir)
-    except BaseException:
-        shutil.rmtree(workdir, ignore_errors=True)
-        raise
-    finally:
-        asyncio.get_running_loop().call_later(PREFETCH_TTL, _cleanup, key, workdir)
-
-
-def _cleanup(key: str, workdir: str):
-    shutil.rmtree(workdir, ignore_errors=True)
-    task = downloads.get(key)
-    if task and task.done():
-        downloads.pop(key, None)
+async def _download_task(url: str) -> dict:
+    async with download_semaphore:
+        return await run_in_pool(_download, url)
 
 
 def start_download(url: str) -> asyncio.Task:
@@ -223,11 +232,28 @@ def start_download(url: str) -> asyncio.Task:
     key = track_key(url)
     task = downloads.get(key)
     if task and not (task.done() and (task.cancelled() or task.exception())):
-        return task
-    task = asyncio.create_task(_download_task(canonical_url(url), key))
+        if not task.done() or Path(task.result()["path"]).exists():
+            return task
+    task = asyncio.create_task(_download_task(canonical_url(url)))
     task.add_done_callback(lambda t: t.cancelled() or t.exception())  # не терять ошибки
     downloads[key] = task
     return task
+
+
+async def cleanup_loop():
+    """Удаляет скачанные файлы старше PREFETCH_TTL (отправленные всё равно в кэше Telegram)."""
+    while True:
+        await asyncio.sleep(300)
+        now = time.time()
+        for p in AUDIO_DIR.iterdir():
+            try:
+                if now - p.stat().st_mtime > PREFETCH_TTL:
+                    p.unlink()
+            except OSError:
+                pass
+        for k, t in list(downloads.items()):
+            if t.done() and (t.cancelled() or t.exception() or not Path(t.result()["path"]).exists()):
+                downloads.pop(k, None)
 
 
 # ---------- оформление ----------
@@ -380,7 +406,7 @@ async def handle_query(message: Message):
     status = await message.answer(f"🔎 <i>Ищу для тебя «{q}»...</i> ✨")
     await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
     try:
-        results = await asyncio.to_thread(_search, query)
+        results = await run_in_pool(_search, query)
     except Exception:
         log.exception("search failed")
         await status.edit_text("🥺 Что-то пошло не так при поиске, попробуй ещё разок 💕")
@@ -452,6 +478,8 @@ async def main():
     if not shutil.which("ffmpeg"):
         log.warning("ffmpeg не найден в PATH — редкие форматы не будут конвертироваться")
     await setup_profile()
+    asyncio.create_task(cleanup_loop())
+    executor.submit(_ydl_download)  # прогреваем заранее
     log.info("Бот запущен")
     await dp.start_polling(bot)
 
