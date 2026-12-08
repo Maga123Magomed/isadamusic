@@ -683,7 +683,8 @@ async def handle_query(message: Message):
             sk = uuid.uuid4().hex[:12]
             search_cache[sk] = {"title": v["title"], "url": key_to_url(key),
                                 "duration": None, "uploader": v.get("performer", "")}
-            label = f"⚡ {v.get('performer', '')} — {v['title']}".replace("⚡  — ", "⚡ ")
+            label = (f"{NUM[i]} {v['performer']} — {v['title']}" if v.get("performer")
+                     else f"{NUM[i]} {v['title']}")
             if len(label) > 58:
                 label = label[:57] + "…"
             buttons.append([InlineKeyboardButton(text=label, callback_data=f"dl:{sk}")])
@@ -691,9 +692,9 @@ async def handle_query(message: Message):
             lines.append(f"{NUM[i]} <b>{html.escape(v['title'])}</b>{who}")
         buttons.append([InlineKeyboardButton(text="🔎 Другие варианты", callback_data=f"more:{mk}")])
         await message.answer(
-            f"⚡ <b>Уже есть в библиотеке:</b>\n{LINE}\n\n"
+            f"🎀 <b>Нашла для тебя по запросу «{q}»:</b>\n{LINE}\n\n"
             + "\n\n".join(lines)
-            + f"\n\n{LINE}\n💗 <i>Нажми — и трек придёт мгновенно</i>",
+            + f"\n\n{LINE}\n💗 <i>Выбери трек кнопкой ниже</i>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         )
         return
