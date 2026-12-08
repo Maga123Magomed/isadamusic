@@ -1,0 +1,21 @@
+name = "isada-music-bot"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+# раз в минуту бот доделывает загрузки, которые не успели за один запрос
+[triggers]
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "isada-music"
+database_id = "484eabbd-572f-4e6d-8c79-deb5e44af1d7"
+
+[vars]
+STORAGE_CHAT_ID = "-1006091054012"
+
+# Секреты (не в этом файле!), задаются командой `npx wrangler secret put ИМЯ`:
+#   BOT_TOKEN       — токен бота от @BotFather
+#   RAPIDAPI_KEY    — ключ RapidAPI (YouTube Info & Download API)
+#   WEBHOOK_SECRET  — любая длинная случайная строка

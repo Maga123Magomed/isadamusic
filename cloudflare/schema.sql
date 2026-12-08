@@ -1,0 +1,35 @@
+CREATE TABLE IF NOT EXISTS tracks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  key TEXT UNIQUE NOT NULL,
+  file_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  performer TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL,
+  duration INTEGER,
+  dirty INTEGER NOT NULL DEFAULT 0,
+  ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS tracks_name ON tracks(name);
+
+CREATE TABLE IF NOT EXISTS jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id INTEGER NOT NULL,
+  status_msg INTEGER,
+  src TEXT NOT NULL,
+  key TEXT NOT NULL,
+  rapid_id TEXT,
+  title TEXT,
+  performer TEXT,
+  duration INTEGER,
+  thumb TEXT,
+  state TEXT NOT NULL DEFAULT 'pending',
+  tries INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jobs_state ON jobs(state, created);
+
+CREATE TABLE IF NOT EXISTS search_cache (
+  q TEXT PRIMARY KEY,
+  data TEXT NOT NULL,
+  ts INTEGER NOT NULL
+);
