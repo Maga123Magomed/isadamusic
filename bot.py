@@ -165,7 +165,7 @@ def _search(query: str) -> list[dict]:
 
 
 def _search_raw(query: str) -> list[dict]:
-    info = _ydl_search().extract_info(f"ytsearch{SEARCH_RESULTS}:{query}", download=False)
+    info = _ydl_search().extract_info(f"ytsearch{SEARCH_RESULTS * 2}:{query}", download=False)
     results = []
     for e in info.get("entries") or []:
         if not e:
@@ -662,44 +662,37 @@ async def handle_link(message: Message):
     await send_track(message, url)
 
 
-# запросы для кнопки «другие варианты»: короткий id -> текст запроса
+# запросы для старых кнопок «другие варианты»: короткий id -> текст запроса
 more_queries: dict[str, str] = {}
+
+
+def render_results(query: str, items: list[dict]) -> tuple[str, InlineKeyboardMarkup]:
+    """Один общий список: сначала треки из библиотеки, потом с YouTube."""
+    q = html.escape(query)
+    buttons, lines = [], []
+    for i, r in enumerate(items[:SEARCH_RESULTS]):
+        sk = uuid.uuid4().hex[:12]
+        search_cache[sk] = r
+        who_plain = r.get("uploader") or ""
+        dur = f" · {fmt_duration(r['duration'])}" if r.get("duration") else ""
+        label = f"{NUM[i]} {who_plain} — {r['title']}" if r.get("lib") and who_plain else f"{NUM[i]} {r['title']}"
+        if len(label) > 52:
+            label = label[:51] + "…"
+        buttons.append([InlineKeyboardButton(text=label + dur, callback_data=f"dl:{sk}")])
+        who = f" — <i>{html.escape(who_plain)}</i>" if who_plain else ""
+        code = f"  <code>{fmt_duration(r['duration'])}</code>" if r.get("duration") else ""
+        lines.append(f"{NUM[i]} <b>{html.escape(r['title'])}</b>{who}{code}")
+    while len(search_cache) > 2000:
+        search_cache.pop(next(iter(search_cache)))
+    text = (f"🎀 <b>Нашла для тебя по запросу «{q}»:</b>\n{LINE}\n\n"
+            + "\n\n".join(lines)
+            + f"\n\n{LINE}\n💗 <i>Выбери трек кнопкой ниже</i>")
+    return text, InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 @dp.message(F.text & ~F.text.startswith("/"))
 async def handle_query(message: Message):
-    query = message.text.strip()
-    q = html.escape(query)
-
-    # 1) сначала — мгновенно из библиотеки
-    found = lib_search(query)
-    if found:
-        mk = uuid.uuid4().hex[:12]
-        more_queries[mk] = query
-        while len(more_queries) > 2000:
-            more_queries.pop(next(iter(more_queries)))
-        buttons, lines = [], []
-        for i, (key, v) in enumerate(found):
-            sk = uuid.uuid4().hex[:12]
-            search_cache[sk] = {"title": v["title"], "url": key_to_url(key),
-                                "duration": None, "uploader": v.get("performer", "")}
-            label = (f"{NUM[i]} {v['performer']} — {v['title']}" if v.get("performer")
-                     else f"{NUM[i]} {v['title']}")
-            if len(label) > 58:
-                label = label[:57] + "…"
-            buttons.append([InlineKeyboardButton(text=label, callback_data=f"dl:{sk}")])
-            who = f" — <i>{html.escape(v['performer'])}</i>" if v.get("performer") else ""
-            lines.append(f"{NUM[i]} <b>{html.escape(v['title'])}</b>{who}")
-        buttons.append([InlineKeyboardButton(text="🔎 Другие варианты", callback_data=f"more:{mk}")])
-        await message.answer(
-            f"🎀 <b>Нашла для тебя по запросу «{q}»:</b>\n{LINE}\n\n"
-            + "\n\n".join(lines)
-            + f"\n\n{LINE}\n💗 <i>Выбери трек кнопкой ниже</i>",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-        )
-        return
-
-    await search_and_show(message, query)
+    await search_and_show(message, message.text.strip())
 
 
 @dp.callback_query(F.data.startswith("more:"))
@@ -708,7 +701,7 @@ async def handle_more(call: CallbackQuery):
     if not query:
         await call.answer("Запрос устарел, напиши его ещё раз 💕", show_alert=True)
         return
-    await call.answer("🔎 Ищу ещё...")
+    await call.answer("🔎 Ищу...")
     await search_and_show(call.message, query)
 
 
@@ -722,54 +715,72 @@ async def cmd_library(message: Message):
     )
 
 
+NOISE_WORDS = set("official video audio music clip lyric lyrics lyricvideo visualizer hd hq 4k mv "
+                  "премьера клип клипа официальный официальное видео аудио текст песни трек "
+                  "feat ft prod topic vevo".split())
+
+
+def is_same_track(r: dict, seen_names: set[str]) -> bool:
+    """YouTube-результат — тот же трек, что уже есть из библиотеки (без ремиксов и т.п.)."""
+    yt = set(norm_tokens(r["title"])) | set(norm_tokens(r.get("uploader", "")))
+    yt_title = {t for t in norm_tokens(r["title"]) if not t.isdigit()} - NOISE_WORDS
+    for n in seen_names:
+        lib = set(n.split())
+        if lib and lib <= yt and not (yt_title - lib):
+            return True
+    return False
+
+
 async def search_and_show(message: Message, query: str):
     q = html.escape(query)
-    status = await message.answer(f"🔎 <i>Ищу для тебя «{q}»...</i> ✨")
-    await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
-    try:
-        results = await run_in_pool(_search, query)
-    except Exception:
-        log.exception("search failed")
-        await status.edit_text("🥺 Что-то пошло не так при поиске, попробуй ещё разок 💕")
-        return
+    no_preview = LinkPreviewOptions(is_disabled=True)
 
-    if not results:
+    # 1) библиотека — мгновенно
+    items = [{"title": v["title"], "url": key_to_url(k), "duration": v.get("duration"),
+              "uploader": v.get("performer", ""), "lib": True}
+             for k, v in lib_search(query)]
+    if items:
+        text, kb = render_results(query, items)
+        status = await message.answer(text, reply_markup=kb, link_preview_options=no_preview)
+    else:
+        status = await message.answer(f"🔎 <i>Ищу для тебя «{q}»...</i> ✨")
+    await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+
+    # 2) добираем до 5 песен с YouTube
+    if len(items) < SEARCH_RESULTS:
+        try:
+            results = await run_in_pool(_search, query)
+        except Exception:
+            log.exception("search failed")
+            results = []
+        seen = {track_key(i["url"]) for i in items}
+        seen_names = {" ".join(norm_tokens(f"{i['uploader']} {i['title']}")) for i in items}
+        for r in results:
+            if len(items) >= SEARCH_RESULTS:
+                break
+            key = track_key(r["url"])
+            if key in seen:
+                continue
+            # тот же трек уже есть из библиотеки — не дублируем
+            if is_same_track(r, seen_names):
+                continue
+            seen.add(key)
+            items.append(r)
+            if key not in sent_cache:
+                start_download(r["url"])  # пока она выбирает — уже качаем
+
+    if not items:
         await status.edit_text(
             f"🙈 По запросу «{q}» ничего не нашлось...\n"
             "Попробуй написать по-другому 💭"
         )
         return
 
-    # пока она выбирает — уже качаем первые варианты
-    for r in results[:PREFETCH_TOP]:
-        if track_key(r["url"]) not in sent_cache:
-            start_download(r["url"])
-
-    buttons = []
-    lines = []
-    for i, r in enumerate(results):
-        key = uuid.uuid4().hex[:12]
-        search_cache[key] = r
-        dur = fmt_duration(r["duration"])
-        label = f"{NUM[i]} {r['title']}"
-        if len(label) > 52:
-            label = label[:51] + "…"
-        buttons.append([InlineKeyboardButton(text=f"{label} · {dur}", callback_data=f"dl:{key}")])
-        who = f" — <i>{html.escape(r['uploader'])}</i>" if r["uploader"] else ""
-        lines.append(f"{NUM[i]} <b>{html.escape(r['title'])}</b>{who}  <code>{dur}</code>")
-
-    # чтобы кэш не рос бесконечно
-    while len(search_cache) > 2000:
-        search_cache.pop(next(iter(search_cache)))
-
-    await status.edit_text(
-        f"🎀 <b>Нашла для тебя по запросу «{q}»:</b>\n"
-        f"{LINE}\n\n"
-        + "\n\n".join(lines)
-        + f"\n\n{LINE}\n💗 <i>Выбери трек кнопкой ниже</i>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-        link_preview_options=LinkPreviewOptions(is_disabled=True),
-    )
+    text, kb = render_results(query, items)
+    try:
+        await status.edit_text(text, reply_markup=kb, link_preview_options=no_preview)
+    except Exception:
+        pass  # список не изменился
 
 
 @dp.callback_query(F.data.startswith("dl:"))
